@@ -1,4 +1,29 @@
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
+import { staticPreview } from './staticPreview.js';
+
+function getApiBase() {
+  if (typeof window !== 'undefined') {
+    const override = new URLSearchParams(window.location.search).get('api');
+    if (override) return override.replace(/\/+$/, '');
+  }
+  return import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000';
+}
+
+const API_BASE = getApiBase();
+
+function isHostedStatic() {
+  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+}
+
+async function withHostedFallback(liveCall, fallbackCall) {
+  try {
+    return await liveCall();
+  } catch (err) {
+    if (isHostedStatic()) {
+      return fallbackCall();
+    }
+    throw err;
+  }
+}
 
 async function request(path, options = {}) {
   const { timeoutMs = 35000, ...fetchOptions } = options;
@@ -47,7 +72,13 @@ async function request(path, options = {}) {
 }
 
 export function fetchState(domain) {
-  return request(`/api/state?domain=${encodeURIComponent(domain)}`);
+  return withHostedFallback(
+    () =>
+      request(`/api/state?domain=${encodeURIComponent(domain)}`, {
+        timeoutMs: isHostedStatic() ? 2200 : 35000,
+      }),
+    () => staticPreview.fetchState(domain),
+  );
 }
 
 export function runDisruption({ domain, text, presetId }) {
@@ -55,45 +86,65 @@ export function runDisruption({ domain, text, presetId }) {
     domain,
     ...(presetId ? { preset_id: presetId } : { text }),
   };
-  return request('/api/disrupt', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
+  return withHostedFallback(
+    () =>
+      request('/api/disrupt', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    () => staticPreview.runDisruption({ domain, text, presetId }),
+  );
 }
 
 export function runRecovery({ domain, impactedJobs }) {
-  return request('/api/recover', {
-    method: 'POST',
-    body: JSON.stringify({
-      domain,
-      impacted_jobs: impactedJobs,
-    }),
-  });
+  return withHostedFallback(
+    () =>
+      request('/api/recover', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain,
+          impacted_jobs: impactedJobs,
+        }),
+      }),
+    () => staticPreview.runRecovery({ domain, impactedJobs }),
+  );
 }
 
 export function resetDomain(domain) {
-  return request(`/api/reset?domain=${encodeURIComponent(domain)}`, {
-    method: 'POST',
-  });
+  return withHostedFallback(
+    () =>
+      request(`/api/reset?domain=${encodeURIComponent(domain)}`, {
+        method: 'POST',
+      }),
+    () => staticPreview.resetDomain(domain),
+  );
 }
 
 export function toggleJobFlex({ domain, jobId }) {
-  return request('/api/jobs/toggle-flex', {
-    method: 'POST',
-    body: JSON.stringify({ domain, job_id: jobId }),
-  });
+  return withHostedFallback(
+    () =>
+      request('/api/jobs/toggle-flex', {
+        method: 'POST',
+        body: JSON.stringify({ domain, job_id: jobId }),
+      }),
+    () => staticPreview.toggleJobFlex({ domain, jobId }),
+  );
 }
 
 export function applyHealedPlan({ domain, targetId, delayMinutes, healedPlan }) {
-  return request('/api/apply-heal', {
-    method: 'POST',
-    body: JSON.stringify({
-      domain,
-      target_id: targetId,
-      delay_minutes: delayMinutes,
-      healed_plan: healedPlan,
-    }),
-  });
+  return withHostedFallback(
+    () =>
+      request('/api/apply-heal', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain,
+          target_id: targetId,
+          delay_minutes: delayMinutes,
+          healed_plan: healedPlan,
+        }),
+      }),
+    () => staticPreview.applyHealedPlan({ domain, healedPlan }),
+  );
 }
 
 export function addCustomJob({
@@ -106,19 +157,33 @@ export function addCustomJob({
   flexible,
   resources,
 }) {
-  return request('/api/jobs', {
-    method: 'POST',
-    body: JSON.stringify({
-      domain,
-      title,
-      client,
-      start_min: startMin,
-      duration_min: durationMin,
-      revenue_yen: revenueYen,
-      flexible,
-      resources,
-    }),
-  });
+  return withHostedFallback(
+    () =>
+      request('/api/jobs', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain,
+          title,
+          client,
+          start_min: startMin,
+          duration_min: durationMin,
+          revenue_yen: revenueYen,
+          flexible,
+          resources,
+        }),
+      }),
+    () =>
+      staticPreview.addCustomJob({
+        domain,
+        title,
+        client,
+        startMin,
+        durationMin,
+        revenueYen,
+        flexible,
+        resources,
+      }),
+  );
 }
 
 export function formatMinutes(totalMinutes) {
