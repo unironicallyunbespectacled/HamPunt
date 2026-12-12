@@ -1,0 +1,11 @@
+.env
+.env.*
+node_modules/
+.venv/
+venv/
+dist/
+__pycache__/
+*.lock
+*.png
+*.jpg
+verify.py
