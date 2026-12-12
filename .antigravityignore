@@ -8,4 +8,7 @@ __pycache__/
 *.lock
 *.png
 *.jpg
+shark/
+Gemini skills as of 12122026/
+templates/
 verify.py

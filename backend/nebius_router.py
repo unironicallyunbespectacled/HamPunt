@@ -15,10 +15,10 @@ from openai import BadRequestError, OpenAI
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
 
-# USD per 1M tokens
+# USD per 1M tokens (Tier-1 Gemma-3-27B vs Tier-2 Nemotron-3-Ultra-550B / flagship baseline)
 TIER_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "fast": (0.15, 0.40),
-    "smart": (0.60, 1.80),
+    "fast": (0.10, 0.30),
+    "smart": (1.50, 4.50),
 }
 FLAGSHIP_PRICING_PER_1M: tuple[float, float] = (1.50, 4.50)
 
@@ -75,7 +75,7 @@ def _get_client_and_models() -> tuple[OpenAI, str, str]:
     if not fast_model or not smart_model:
         raise RuntimeError("NEBIUS_FAST_MODEL and NEBIUS_SMART_MODEL must be set in .env")
 
-    client = OpenAI(base_url=NEBIUS_BASE_URL, api_key=api_key)
+    client = OpenAI(base_url=NEBIUS_BASE_URL, api_key=api_key, timeout=25.0, max_retries=1)
     return client, fast_model, smart_model
 
 
@@ -142,21 +142,30 @@ def _resolve_job_id(candidate: str, jobs: list[dict[str, Any]]) -> str:
     raise ValueError(f"Extracted target_id '{candidate}' did not match any scheduled job")
 
 
-def extract_disruption(text: str, jobs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+def extract_disruption(
+    text: str,
+    jobs: list[dict[str, Any]],
+    resource_names: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Tier-1 fast model extraction of target job and delay minutes from JP/EN text."""
     _, fast_model, _ = _get_client_and_models()
+    res_map = resource_names or {}
 
-    catalog_lines = [
-        (
+    catalog_lines = []
+    for j in jobs:
+        res_labels = [res_map.get(r, r) for r in j.get("resources", [])]
+        res_str = ", ".join(res_labels) if res_labels else "None"
+        catalog_lines.append(
             f"- id={j['id']} | time={_fmt_hhmm(j['start_min'])} | dur={j['duration_min']}m "
-            f"| client={j['client']} | title_en={j['title']} | title_jp={j.get('title_jp', '')}"
+            f"| client={j['client']} | title_en={j['title']} | title_jp={j.get('title_jp', '')} "
+            f"| resources={res_str}"
         )
-        for j in jobs
-    ]
     catalog = "\n".join(catalog_lines)
 
     system_prompt = (
         "You extract operational schedule disruptions from English or Japanese text.\n"
+        "If the report names a shared resource, staff member, room, or machine without naming a client, "
+        "select the earliest scheduled job in the catalog that uses that resource.\n"
         "Return ONLY valid JSON with exact keys:\n"
         '{"target_id": "<exact job id from catalog>", "delay_minutes": <integer>, '
         '"reason": "<concise English summary>", "quoted_evidence": "<exact substring from input>"}'
@@ -185,6 +194,8 @@ def extract_disruption(text: str, jobs: list[dict[str, Any]]) -> tuple[dict[str,
     if isinstance(raw_delay, str):
         m = re.search(r"\d+", raw_delay)
         delay_minutes = int(m.group(0)) if m else 0
+    elif raw_delay is None:
+        delay_minutes = 0
     else:
         delay_minutes = int(raw_delay)
     if delay_minutes <= 0:
@@ -227,16 +238,21 @@ def generate_recovery_notices(
             "new_time": _fmt_hhmm(int(j.get("new_start", 540))),
             "shift_min": int(j.get("shift_min", 0)),
             "walkout_risk": bool(j.get("walkout_risk", False)),
+            **({"action": j["action"]} if j.get("action") else {}),
         }
         for j in capped
     ]
 
     system_prompt = (
         "You are a bilingual hospitality & operations coordinator in Tokyo.\n"
-        "For each impacted client job, write:\n"
-        "1) jp_keigo: polite, natural Japanese keigo apology & reschedule notice (must use real Japanese characters).\n"
+        "For each impacted client job:\n"
+        "- If action is 'repacked_to_slack_gap' or 'moved_to_end_of_day', frame it as a calm, proactive reschedule "
+        "to their new zero-wait slot (new_time) so they avoid waiting.\n"
+        "- Otherwise, write a polite delay apology and recovery offer for the shifted slot.\n"
+        "Write:\n"
+        "1) jp_keigo: polite, natural Japanese keigo notice (must use real Japanese characters).\n"
         "2) en_message: clear, warm English explanation.\n"
-        "3) options: exactly 2 concrete behavioral choice-architecture options (e.g. shifted priority slot vs. later slot + small goodwill perk).\n"
+        "3) options: exactly 2 concrete behavioral choice-architecture options (e.g. confirmed slot at new_time vs. later slot + small goodwill perk).\n"
         'Return ONLY valid JSON: {"notices": [{"job_id": "...", "client": "...", "jp_keigo": "...", "en_message": "...", "options": ["...", "..."]}]}'
     )
     user_prompt = (
@@ -258,9 +274,25 @@ def generate_recovery_notices(
     if not isinstance(raw_notices, list):
         raise ValueError("Expected 'notices' list from generate_recovery_notices")
 
+    by_job_id: dict[str, dict[str, Any]] = {}
+    for item in raw_notices:
+        if isinstance(item, dict) and item.get("job_id"):
+            by_job_id[str(item["job_id"])] = item
+
     notices: list[dict[str, Any]] = []
     for idx, src in enumerate(capped):
-        item = raw_notices[idx] if idx < len(raw_notices) and isinstance(raw_notices[idx], dict) else {}
+        src_id = str(src.get("id", ""))
+        item = by_job_id.get(src_id)
+        if item is None:
+            item = raw_notices[idx] if idx < len(raw_notices) and isinstance(raw_notices[idx], dict) else {}
+
+        jp_keigo = str(item.get("jp_keigo") or "").strip()
+        en_message = str(item.get("en_message") or "").strip()
+        if not jp_keigo or not re.search(r"[\u3040-\u30ff\u4e00-\u9faf]", jp_keigo):
+            raise ValueError(f"Tier-2 notice for {src_id or idx} missing valid Japanese keigo")
+        if not en_message:
+            raise ValueError(f"Tier-2 notice for {src_id or idx} missing English message")
+
         opts = item.get("options") if isinstance(item.get("options"), list) else []
         clean_opts = [str(o).strip() for o in opts if str(o).strip()][:2]
         while len(clean_opts) < 2:
@@ -271,10 +303,10 @@ def generate_recovery_notices(
 
         notices.append(
             {
-                "job_id": str(item.get("job_id") or src.get("id", "")),
+                "job_id": str(item.get("job_id") or src_id),
                 "client": str(item.get("client") or src.get("client", "")),
-                "jp_keigo": str(item.get("jp_keigo") or "").strip(),
-                "en_message": str(item.get("en_message") or "").strip(),
+                "jp_keigo": jp_keigo,
+                "en_message": en_message,
                 "options": clean_opts,
             }
         )

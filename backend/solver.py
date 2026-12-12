@@ -59,30 +59,37 @@ def _propagate(
         ordered_ids = sorted(job_map.keys(), key=lambda j: (cur_start[j], orig_start[j], orig_idx[j]))
 
         for a_id in ordered_ids:
-            if hop[a_id] is None:
-                continue
             a_job = job_map[a_id]
             a_end = cur_end[a_id]
             a_hop = hop[a_id]
-            assert a_hop is not None
 
             # 1. Explicit PRECEDES edges
             for b_id in a_job.get("precedes", []):
                 if b_id not in job_map:
+                    continue
+                if not (overrides or a_hop is not None or hop[b_id] is not None):
                     continue
                 if a_end > cur_start[b_id]:
                     cur_start[b_id] = a_end
                     cur_end[b_id] = a_end + dur[b_id] + (max(0, int(delay_minutes)) if b_id == target_id else 0)
                     shared = [r for r in a_job.get("resources", []) if r in res_sets[b_id]]
                     connector = res_names.get(shared[0], shared[0]) if shared else "PRECEDES"
-                    hop[b_id] = a_hop + 1
-                    path[b_id] = path[a_id] + [connector, job_map[b_id]["title"]]
+                    if a_hop is not None:
+                        hop[b_id] = a_hop + 1
+                        path[b_id] = path[a_id] + [connector, job_map[b_id]["title"]]
+                    else:
+                        hop[b_id] = max(1, hop[b_id] or 1)
+                        occ_edge = f"{connector} (occupied by {a_job['title']})"
+                        if len(path[b_id]) < 2 or path[b_id][-2] != occ_edge:
+                            path[b_id] = path[b_id] + [occ_edge, job_map[b_id]["title"]]
                     changed = True
 
             # 2. Shared resource overlaps
             a_order = (cur_start[a_id], orig_start[a_id], orig_idx[a_id])
             for b_id in ordered_ids:
                 if b_id == a_id:
+                    continue
+                if not (overrides or a_hop is not None or hop[b_id] is not None):
                     continue
                 b_order = (cur_start[b_id], orig_start[b_id], orig_idx[b_id])
                 if b_order <= a_order:
@@ -94,8 +101,14 @@ def _propagate(
                     cur_start[b_id] = a_end
                     cur_end[b_id] = a_end + dur[b_id] + (max(0, int(delay_minutes)) if b_id == target_id else 0)
                     connector = res_names.get(shared[0], shared[0])
-                    hop[b_id] = a_hop + 1
-                    path[b_id] = path[a_id] + [connector, job_map[b_id]["title"]]
+                    if a_hop is not None:
+                        hop[b_id] = a_hop + 1
+                        path[b_id] = path[a_id] + [connector, job_map[b_id]["title"]]
+                    else:
+                        hop[b_id] = max(1, hop[b_id] or 1)
+                        occ_edge = f"{connector} (occupied by {a_job['title']})"
+                        if len(path[b_id]) < 2 or path[b_id][-2] != occ_edge:
+                            path[b_id] = path[b_id] + [occ_edge, job_map[b_id]["title"]]
                     changed = True
 
         if not changed:
@@ -119,7 +132,7 @@ def _find_candidate_slots(
 
     min_start = int(target_job["start_min"])
     for other in jobs:
-        if job_id in other.get("precedes", []):
+        if job_id in other.get("precedes", []) and other["id"] in cur_ends:
             min_start = max(min_start, cur_ends[other["id"]])
 
     max_end = day_end_min
@@ -130,7 +143,7 @@ def _find_candidate_slots(
     busy_intervals: list[tuple[int, int]] = []
     for other in jobs:
         oid = other["id"]
-        if oid == job_id:
+        if oid == job_id or oid not in cur_starts:
             continue
         if my_res & set(other.get("resources", [])):
             busy_intervals.append((cur_starts[oid], cur_ends[oid]))
@@ -139,14 +152,13 @@ def _find_candidate_slots(
     candidates: list[int] = []
     probe = min_start
     for b_start, b_end in busy_intervals:
-        if probe + dur <= b_start:
-            if probe + dur <= max_end:
+        if probe + dur <= b_start and probe + dur <= max_end:
+            if probe not in candidates:
                 candidates.append(probe)
-            break
         if probe < b_end:
             probe = b_end
 
-    if not candidates and probe + dur <= max_end:
+    if probe + dur <= max_end and probe not in candidates:
         candidates.append(probe)
 
     eod_slot = max(min_start, max((b_end for _, b_end in busy_intervals), default=min_start))
@@ -235,7 +247,16 @@ def compute_cascade(
         for fid in flexible_impacted_ids:
             if fid in repacked_ids:
                 continue
-            slots = _find_candidate_slots(fid, jobs, healed_starts, healed_ends, day_end_min)
+            jobs_wo_fid = [j for j in jobs if j["id"] != fid]
+            overrides_wo_fid = {k: v for k, v in overrides.items() if k != fid}
+            starts_wo_fid, ends_wo_fid, _, _ = _propagate(
+                jobs_wo_fid,
+                target_id,
+                delay,
+                res_names,
+                start_overrides=overrides_wo_fid,
+            )
+            slots = _find_candidate_slots(fid, jobs, starts_wo_fid, ends_wo_fid, day_end_min)
             for slot in slots:
                 trial_overrides = dict(overrides)
                 trial_overrides[fid] = slot
@@ -282,6 +303,8 @@ def compute_cascade(
     total_delay_after = best_score[0]
     risk_yen_after = best_score[1]
     revenue_protected_yen = max(0, revenue_at_risk_yen - risk_yen_after)
+    repacked_count = len(repacked_ids)
+    kept_on_time_count = sum(1 for h in healed_plan if h["action"] == "cascade_eliminated")
 
     return {
         "impacted": impacted,
@@ -290,4 +313,6 @@ def compute_cascade(
         "total_delay_after": total_delay_after,
         "revenue_at_risk_yen": revenue_at_risk_yen,
         "revenue_protected_yen": revenue_protected_yen,
+        "repacked_count": repacked_count,
+        "kept_on_time_count": kept_on_time_count,
     }
